@@ -1,3 +1,4 @@
+
 """
 Validate a persistent CISS case package and create its manifest.
 """
@@ -7,6 +8,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import zipfile
+
 
 class CaseValidator:
     """
@@ -22,7 +24,10 @@ class CaseValidator:
             )
 
         try:
-            with file_path.open("r", encoding="utf-8") as input_file:
+            with file_path.open(
+                "r",
+                encoding="utf-8",
+            ) as input_file:
                 return json.load(input_file)
 
         except json.JSONDecodeError as error:
@@ -56,6 +61,7 @@ class CaseValidator:
         case_id,
         case_directory,
         extracted_directory,
+        extraction_policy="full",
     ):
         """
         Validate the three persistent JSON files and temporary assets.
@@ -105,8 +111,15 @@ class CaseValidator:
 
         assets = registry.get("assets", [])
 
+        # Allow an empty registry for edr_only extraction.
         if not assets:
-            errors.append("Asset registry contains no assets.")
+            if extraction_policy == "edr_only":
+                warnings.append(
+                    "No CDRX assets were extracted under "
+                    "the edr_only policy."
+                )
+            else:
+                errors.append("Asset registry contains no assets.")
 
         # Check for duplicate asset IDs.
         asset_ids = [
@@ -167,8 +180,6 @@ class CaseValidator:
             for asset in assets
         )
 
-
-
         # Validate export.xlsx.
         export_valid = False
 
@@ -201,6 +212,11 @@ class CaseValidator:
         manifest = {
             "schema_version": "1.0",
             "case_id": case_id,
+            "extraction_policy": extraction_policy,
+            "edr_available": any(
+                str(asset.get("extension", "")).lower() == ".cdrx"
+                for asset in assets
+            ),
             "created_at": datetime.now(
                 timezone.utc
             ).isoformat(),
@@ -254,4 +270,3 @@ class CaseValidator:
                 print(f"  - {warning}")
 
         return manifest
-    

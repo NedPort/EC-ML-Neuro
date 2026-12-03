@@ -1,3 +1,4 @@
+
 """
 Build an inventory of assets contained in a CISS case archive.
 """
@@ -156,7 +157,7 @@ class AssetRegistry:
                     ] = angle
 
         return details
-    
+
     def build(self, case_id, extracted_directory, output_path):
         """
         Scan an extracted case and create assets.json.
@@ -178,8 +179,9 @@ class AssetRegistry:
         )
 
         if not files:
-            raise RuntimeError(
-                f"No files found in {extracted_directory}"
+            print(
+                f"No assets found in {extracted_directory}. "
+                "Creating an empty asset registry."
             )
 
         assets = []
@@ -264,4 +266,3 @@ class AssetRegistry:
             print(f"  {asset_type}: {count}")
 
         return registry
-    

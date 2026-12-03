@@ -1,9 +1,9 @@
+
 """
 Case-level archive extraction and processing.
 """
+
 import json
-from pathlib import Path
-import zipfile
 from pathlib import Path
 import zipfile
 
@@ -72,10 +72,29 @@ class CaseDownloader:
             "navigation_tree_path": tree_path,
         }
 
-    def extract_case_zip(self, zip_path, extraction_directory):
+    def extract_case_zip(
+        self,
+        zip_path,
+        extraction_directory,
+        extraction_policy="full",
+    ):
         """
         Validate and safely extract a case ZIP archive.
+
+        Supported extraction policies:
+            full
+            no_images
+            edr_only
+
+        Currently all policies use full extraction.
         """
+
+        allowed_policies = {"full", "no_images", "edr_only"}
+
+        if extraction_policy not in allowed_policies:
+            raise ValueError(
+                f"Unsupported extraction policy: {extraction_policy}"
+            )
 
         zip_path = Path(zip_path)
         extraction_directory = Path(extraction_directory)
@@ -120,7 +139,37 @@ class CaseDownloader:
                         f"Unsafe path found in ZIP: {member.filename}"
                     )
 
-            archive.extractall(extraction_root)
+            image_extensions = {
+                ".jpg", ".jpeg", ".png", ".gif",
+                ".bmp", ".tif", ".tiff", ".webp",
+            }
+
+            selected_members = []
+
+            for member in members:
+                if member.is_dir():
+                    continue
+
+                extension = Path(member.filename).suffix.lower()
+
+                if extraction_policy == "no_images":
+                    if extension in image_extensions:
+                        continue
+
+                elif extraction_policy == "edr_only":
+                    if extension != ".cdrx":
+                        continue
+
+                selected_members.append(member)
+
+            archive.extractall(
+                path=extraction_root,
+                members=selected_members,
+            )
+
+            print(f"Extraction policy: {extraction_policy}")
+            print(f"ZIP files available: {sum(not m.is_dir() for m in members)}")
+            print(f"Files selected: {len(selected_members)}")
 
         extracted_files = [
             path
@@ -141,4 +190,3 @@ class CaseDownloader:
         print(f"Extracted size: {total_mb:.2f} MB")
 
         return extraction_root
-    
