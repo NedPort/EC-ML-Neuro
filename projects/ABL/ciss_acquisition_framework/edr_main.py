@@ -6,7 +6,7 @@ The workflow:
 2. Downloads only metadata and navigation-tree records first.
 3. Uses evCdc[].edrObtained == 1 as the EDR-candidate rule.
 4. Downloads the complete ZIP only for metadata-positive candidates.
-5. Keeps the complete extracted package.
+5. Extracts ZIP members according to the selected policy (default: full).
 6. Deletes only the ZIP archive after successful extraction/validation.
 7. Confirms CDRX presence from the extracted files.
 
@@ -102,7 +102,7 @@ def load_json_or_none(input_path: Path) -> dict[str, Any] | None:
 
 
 def find_cdrx_files(extracted_directory: Path) -> list[Path]:
-    """Find every CDRX file in a complete extracted CISS archive."""
+    """Find every CDRX file in an extracted CISS archive."""
     if not extracted_directory.is_dir():
         return []
 
@@ -177,7 +177,11 @@ class EdrRunner:
         self,
         data_root: str | Path = DEFAULT_DATA_ROOT,
         manifest_path: str | None = None,
+        extraction_policy: str = "full",
     ) -> None:
+        if extraction_policy not in CaseProcessor.VALID_EXTRACTION_POLICIES:
+            raise ValueError(f"Unsupported extraction policy: {extraction_policy}")
+        self.extraction_policy = extraction_policy
         self.data_root = Path(data_root).expanduser().resolve()
 
         self.manifest_path = (
@@ -359,6 +363,7 @@ class EdrRunner:
             "extracted_directory": (
                 temporary_directory / "extracted"
             ),
+            "extraction_state_path": temporary_directory / "extraction_state.json",
         }
 
     def _write_ledger_row(
@@ -448,7 +453,7 @@ class EdrRunner:
         Screen and process one EDR candidate.
 
         Metadata-negative cases keep only metadata/navigation-tree records.
-        Metadata-positive cases receive the ordinary complete CISS package.
+        Metadata-positive cases receive a policy-selected extraction of the ZIP.
         """
         case_id = int(case_id)
         paths = self._paths_for_case(case_id)
@@ -520,19 +525,38 @@ class EdrRunner:
                 paths["package_manifest_path"]
             )
 
+            extraction_state = load_json_or_none(
+                paths["extraction_state_path"]
+            )
+            recorded_policy = (
+                extraction_state.get("policy")
+                if extraction_state is not None
+                else None
+            )
             package_is_valid = (
                 package_manifest is not None
                 and package_manifest.get("status")
                 == "ready_for_semantic_processing"
                 and paths["extracted_directory"].is_dir()
+                and recorded_policy == self.extraction_policy
             )
+
+            if recorded_policy is not None and recorded_policy != self.extraction_policy:
+                raise RuntimeError(
+                    f"Case {case_id} has extraction policy {recorded_policy!r}; "
+                    f"requested {self.extraction_policy!r}. "
+                    "Existing extraction will not be replaced."
+                )
 
             if package_is_valid:
                 print(
-                    f"Case {case_id}: existing validated package found."
+                    f"Case {case_id}: existing validated package found "
+                    f"(policy={self.extraction_policy})."
                 )
             else:
-                processor.process_case(case_id)
+                processor.process_case(
+                    case_id, extraction_policy=self.extraction_policy
+                )
 
                 package_manifest = load_json_or_none(
                     paths["package_manifest_path"]
@@ -544,7 +568,7 @@ class EdrRunner:
                     != "ready_for_semantic_processing"
                 ):
                     raise RuntimeError(
-                        "The full CISS package did not pass final "
+                        "The selected CISS package did not pass final "
                         "validation."
                     )
 
@@ -990,6 +1014,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--extraction-policy",
+        choices=("full", "no_images", "edr_only"),
+        default="full",
+        help=(
+            "ZIP extraction policy: full (default), no_images, or edr_only. "
+            "The complete ZIP is still downloaded for EDR-positive cases. "
+            "An existing extraction with a different policy is not overwritten."
+        ),
+    )
+
+    parser.add_argument(
         "--retry-failed",
         action="store_true",
         help="Include failed EDR candidates in --run.",
@@ -1025,6 +1060,7 @@ def main() -> None:
     runner = EdrRunner(
         data_root=args.data_root,
         manifest_path=args.manifest,
+        extraction_policy=args.extraction_policy,
     )
 
     action_selected = False

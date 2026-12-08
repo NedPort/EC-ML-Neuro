@@ -1,5 +1,7 @@
+
 """Resumable CISS case processing with verified, policy-aware ZIP extraction."""
 
+import hashlib
 import json
 import os
 import zipfile
@@ -93,7 +95,6 @@ class CaseProcessor:
                 expected = {}
                 for member in members:
                     name = member.filename.replace("\\", "/")
-                    # Do not trust unsafe or duplicate ZIP member paths.
                     parts = Path(name).parts
                     if (
                         not name or name.startswith("/") or ".." in parts
@@ -119,6 +120,92 @@ class CaseProcessor:
                 return True
         except (OSError, zipfile.BadZipFile, ValueError):
             return False
+
+    def _write_source_inventory(
+        self, archive_path, inventory_path, case_id, extraction_policy
+    ):
+        """Persist verified ZIP membership, including policy-excluded entries.
+
+        Call only after _extraction_matches_archive has succeeded.
+        An existing inventory is never silently overwritten with different evidence.
+        """
+        self._validate_extraction_policy(extraction_policy)
+        archive_path = Path(archive_path)
+        inventory_path = Path(inventory_path)
+        selected = set()
+        members = []
+        seen = set()
+
+        with zipfile.ZipFile(archive_path) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename.replace("\\", "/")
+                parts = Path(name).parts
+                if (
+                    not name or name.startswith("/") or ".." in parts
+                    or ":" in name or name in seen
+                ):
+                    raise RuntimeError(f"Unsafe or duplicate ZIP member: {name!r}")
+                seen.add(name)
+                extension = Path(name).suffix.lower()
+                reason = None
+                if extraction_policy == "no_images" and extension in self.IMAGE_EXTENSIONS:
+                    reason = "image_excluded"
+                elif extraction_policy == "edr_only" and extension != ".cdrx":
+                    reason = "non_cdrx_excluded"
+                if reason is None:
+                    selected.add(name)
+                members.append({
+                    "relative_path": name,
+                    "size_bytes": info.file_size,
+                    "crc32": f"{info.CRC:08x}",
+                    "selected": reason is None,
+                    "exclusion_reason": reason,
+                })
+
+        sha256 = hashlib.sha256()
+        with archive_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                sha256.update(chunk)
+
+        inventory = {
+            "schema_version": "1.0",
+            "case_id": int(case_id),
+            "extraction_policy": extraction_policy,
+            "source_zip_sha256": sha256.hexdigest(),
+            "total_members": len(members),
+            "selected_members": len(selected),
+            "excluded_members": len(members) - len(selected),
+            "extraction_verified_against_zip": True,
+            "members": members,
+        }
+
+        if inventory_path.exists():
+            try:
+                with inventory_path.open("r", encoding="utf-8") as stream:
+                    existing = json.load(stream)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Existing source inventory is invalid: {inventory_path}"
+                ) from exc
+            if existing != inventory:
+                raise RuntimeError(
+                    f"Source inventory conflicts with verified ZIP: {inventory_path}"
+                )
+            return inventory
+
+        inventory_path.parent.mkdir(parents=True, exist_ok=True)
+        pending = inventory_path.with_name(inventory_path.name + ".pending")
+        if pending.exists():
+            raise RuntimeError(f"Inspect unfinished inventory write: {pending}")
+        with pending.open("x", encoding="utf-8") as stream:
+            json.dump(inventory, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending.replace(inventory_path)
+        return inventory
 
     def _registry_matches_extraction(self, registry_path, extracted_directory, case_id):
         if not self._is_valid_json(registry_path):
@@ -174,7 +261,6 @@ class CaseProcessor:
                 os.fsync(stream.fileno())
             pending.replace(state_path)
         except BaseException:
-            # Preserve pending state for inspection on failure.
             raise
 
     def _matching_existing_policy(self, archive_path, extracted_directory):
@@ -268,6 +354,7 @@ class CaseProcessor:
         metadata_path = case_directory / "metadata.json"
         tree_path = case_directory / "navigation_tree.json"
         registry_path = case_directory / "assets.json"
+        inventory_path = case_directory / "source_inventory.json"
         export_path = case_directory / "export.xlsx"
         case_directory.mkdir(parents=True, exist_ok=True)
         temporary_directory.mkdir(parents=True, exist_ok=True)
@@ -281,6 +368,15 @@ class CaseProcessor:
                 case_id=case_id, output_directory=case_directory
             )
 
+        # Reject recorded policy conflicts before any ZIP download.
+        state = self._read_extraction_state(state_path)
+        if state and state["policy"] != extraction_policy:
+            raise RuntimeError(
+                f"Extraction policy conflict for case {case_id}: "
+                f"recorded={state['policy']!r}, requested={extraction_policy!r}. "
+                "Do not replace an existing extraction implicitly."
+            )
+
         # Stage 2: reuse ZIP or download it
         if zipfile.is_zipfile(archive_path):
             print(f"Case ZIP already exists: {archive_path}")
@@ -292,14 +388,6 @@ class CaseProcessor:
             raise RuntimeError(f"Invalid case ZIP: {archive_path}")
 
         # Stage 3: policy-aware, verified extraction and recovery
-        state = self._read_extraction_state(state_path)
-        if state and state["policy"] != extraction_policy:
-            raise RuntimeError(
-                f"Extraction policy conflict for case {case_id}: "
-                f"recorded={state['policy']!r}, requested={extraction_policy!r}. "
-                "Do not replace an existing extraction implicitly."
-            )
-
         self._restore_interrupted_promotion(
             archive_path, extracted_directory, recovery_directory,
             backup_directory, extraction_policy,
@@ -346,10 +434,21 @@ class CaseProcessor:
         if not self._extraction_matches_archive(
             archive_path, extracted_directory, extraction_policy
         ):
-            raise RuntimeError(f"Final extraction CRC verification failed: {extracted_directory}")
+            raise RuntimeError(
+                f"Final extraction CRC verification failed: {extracted_directory}"
+            )
         if not state:
             self._write_extraction_state(state_path, extraction_policy)
             print(f"Extraction policy recorded: {extraction_policy}")
+
+        # Preserve independently auditable source membership before ZIP cleanup.
+        inventory = self._write_source_inventory(
+            archive_path, inventory_path, case_id, extraction_policy
+        )
+        print(
+            "Verified source inventory saved: "
+            f"{inventory['selected_members']}/{inventory['total_members']} selected"
+        )
 
         # Stage 4: asset registry
         if self._registry_matches_extraction(registry_path, extracted_directory, case_id):

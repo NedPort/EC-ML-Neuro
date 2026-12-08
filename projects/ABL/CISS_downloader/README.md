@@ -373,3 +373,277 @@ data/processed/edr_new/
 `pipeline_review.csv` contains expected review or handoff flags that do not represent pipeline failures.
 
 The historical validation population contains **1,422 reports**. The production inventory contains **1,853 reports**, including **431 newly processed reports**.
+
+
+
+
+## EDR Acquisition, CDRX Inventory, and Bosch Report Export
+
+The framework supports a metadata-guided workflow for acquiring Event Data Recorder (EDR) files from NHTSA Crash Investigation Sampling System (CISS) cases, identifying locally available Bosch Crash Data Retrieval (`.cdrx`) files, and automating their export to PDF and CSV using the Bosch Crash Data Retrieval (CDR) application.
+
+The workflow consists of three sequential stages:
+
+```text
+edr_main.py
+    |
+    | Metadata-guided CISS acquisition
+    | Physical CDRX confirmation
+    v
+Downloaded and extracted CISS packages
+    |
+    v
+build_cdrx_inventory.py
+    |
+    | Recursive CDRX discovery
+    | Export availability assessment
+    v
+cdrx_file_inventory.csv
+    |
+    v
+batch_cdr_exports.py
+    |
+    | Bosch CDR GUI automation
+    | PDF and CSV report export
+    v
+PDF / CSV reports + export attempt log
+```
+
+### 1. Metadata-Guided EDR Acquisition
+
+**Script:** `edr_main.py`
+
+The EDR acquisition module identifies candidate cases using CISS metadata before downloading complete case packages.
+
+The metadata field `evCdc[].edrObtained` is used to determine whether a case is potentially associated with EDR data.
+
+For each candidate case, the module:
+
+1. Retrieves and stores case metadata and navigation information.
+2. Evaluates the metadata-based EDR indicator.
+3. Skips full-package downloading when metadata does not indicate an EDR candidate.
+4. Downloads and validates the complete CISS package for metadata-positive candidates.
+5. Searches the extracted package for physical `.cdrx` files.
+6. Updates the acquisition manifest with the resulting status.
+
+Metadata-based EDR identification is treated as a screening mechanism rather than definitive confirmation. A case is classified as `cdrx_confirmed` only when a physical CDRX file is identified.
+
+#### Example commands
+
+Process two pending cases:
+
+```powershell
+uv run python edr_main.py --run --limit 2
+```
+
+Acquire up to ten newly confirmed CDRX cases while screening no more than twenty candidates:
+
+```powershell
+uv run python edr_main.py --run --target-cdrx 10 --max-cases-scanned 20
+```
+
+Retry previously failed cases:
+
+```powershell
+uv run python edr_main.py --run --retry-failed --limit 2
+```
+
+The script also provides a `--headless` option. However, browser automation may encounter HTTP 403 access restrictions depending on the remote service and session conditions. Visible-browser operation was successfully tested.
+
+The `--discover-all` argument is present but is not currently implemented as an operational full-inventory discovery mode.
+
+#### Acquisition records
+
+| Output | Purpose |
+|---|---|
+| `data/manifests/edr_cases.json` | Persistent case acquisition statuses |
+| `data/processed/edr/edr_acquisition_attempts.csv` | Acquisition attempt history |
+| `data/processed/edr/edr_acquisition_summary.json` | Acquisition status summary |
+
+### 2. CDRX File Inventory
+
+**Script:** `build_cdrx_inventory.py`
+
+After acquisition, the inventory module recursively scans downloaded and extracted CISS case directories to identify physical CDRX files.
+
+The default scan structure is:
+
+```text
+data/temp/<case_id>/extracted/Docs/Vehicle */
+```
+
+Each discovered CDRX file is recorded with its case identifier, vehicle identifier, source filename, source path, planned export paths, and existing export availability.
+
+The inventory distinguishes four export states:
+
+| Status | Description |
+|---|---|
+| `needs_cdr_export` | Neither PDF nor CSV exists |
+| `pdf_only_available` | PDF exists; CSV is absent |
+| `csv_only_available` | CSV exists; PDF is absent |
+| `pdf_and_csv_available` | Both PDF and CSV exist |
+
+These statuses describe filesystem availability, not the underlying reason an export is absent.
+
+#### Usage
+
+```powershell
+uv run python build_cdrx_inventory.py
+```
+
+The module generates:
+
+```text
+data/processed/edr/
+├── cdrx_file_inventory.csv
+└── cdrx_file_inventory_metadata.json
+```
+
+The CSV contains one row per discovered CDRX file. The JSON metadata summarizes the scan location, number of CDRX files, number of cases containing CDRX files, case identifiers, and export status counts.
+
+The inventory is regenerated from the current filesystem state whenever the script runs.
+
+The data root can be configured using the `CISS_DATA_ROOT` environment variable.
+
+### 3. Automated Bosch CDR Report Export
+
+**Script:** `batch_cdr_exports.py`
+
+The report export module automates the Windows graphical interface of Bosch Crash Data Retrieval software using Python's `pywinauto` and `win32clipboard` packages.
+
+The module does not independently decode the proprietary CDRX format. Instead, it delegates report interpretation and generation to the installed Bosch CDR application.
+
+For each pending CDRX file, the module:
+
+1. Reads the CDRX inventory.
+2. Selects eligible files that require export.
+3. Launches Bosch CDR.
+4. Opens the selected CDRX file.
+5. Initiates PDF report generation.
+6. Attempts CSV report generation when PDF export is available.
+7. Checks whether generated files exist, are nonempty, and have stable file sizes.
+8. Records the export statuses and any errors.
+9. Closes the Bosch application before processing the next file.
+
+Existing PDF and CSV exports are preserved rather than intentionally overwritten.
+
+#### Requirements
+
+- Windows operating system with an interactive desktop session.
+- Installed and appropriately licensed Bosch Crash Data Retrieval software.
+- Python dependencies including `pywinauto` and `pywin32`.
+- An accessible CDRX inventory generated by `build_cdrx_inventory.py`.
+
+The default Bosch executable location is:
+
+```text
+C:\Program Files (x86)\Bosch\Crash Data Retrieval\CDR.EXE
+```
+
+A different executable path can be configured using the `BOSCH_CDR_EXE` environment variable.
+
+#### Usage
+
+Process one pending CDRX file:
+
+```powershell
+uv run python batch_cdr_exports.py --limit 1
+```
+
+Process up to five pending files:
+
+```powershell
+uv run python batch_cdr_exports.py --limit 5
+```
+
+The default batch limit is three files.
+
+#### Export directory structure
+
+Generated reports are stored alongside their corresponding source CDRX files in a dedicated `cdr_exports` directory.
+
+```text
+data/temp/<case_id>/extracted/Docs/Vehicle <n>/
+├── example.cdrx
+└── cdr_exports/
+    ├── example.PDF
+    └── example.CSV
+```
+
+The exporter also maintains an append-only attempt log:
+
+```text
+data/processed/edr/cdr_export_attempts.csv
+```
+
+Each attempt records the timestamp, case and vehicle identifiers, source CDRX path, expected export paths, PDF and CSV statuses, and any error message.
+
+### 4. Export Limitations and Recovery
+
+The Bosch export process depends on the behavior of the installed CDR application and the availability of report-specific export functions.
+
+Some CDR reports may support PDF generation without enabling CSV export.
+
+The automation may also encounter failures caused by application dialogs, menu navigation, or response timeouts.
+
+In particular, the current implementation uses fixed File-menu navigation positions and waits for expected export dialogs. An unavailable CSV command may therefore appear as a dialog timeout rather than an explicitly classified unsupported export.
+
+The workflow preserves successfully generated files and records failures for subsequent review.
+
+After an interrupted or partially successful batch, the inventory can be refreshed:
+
+```powershell
+uv run python build_cdrx_inventory.py
+```
+
+The export script skips files with both outputs available. It also skips records classified as `pdf_only_available` when the PDF remains present.
+
+Consequently, missing CSV reports are not automatically retried after inventory refresh when their status is PDF-only. Such reports require manual inspection or an explicit change to the retry procedure.
+
+### 5. Initial Workflow Validation
+
+The acquisition, inventory, and export stages were tested using locally acquired CISS cases.
+
+The inventory identified seven CDRX files across six CISS cases.
+
+The final export batch included Case 6869, Vehicle 1, for which PDF generation succeeded but automated CSV export encountered a save-dialog timeout.
+
+The following results summarize the observed workflow before the final inventory refresh:
+
+| Metric | Result |
+|---|---:|
+| CDRX files discovered | 7 |
+| CISS cases containing CDRX | 6 |
+| PDF reports available | 7 |
+| PDF and CSV pairs available | 5 |
+| Reports without an automated CSV export | 2 |
+
+For Case 5162, Vehicle 2, manual inspection showed that the Bosch CSV export toolbar control was disabled. This supports a report-specific CSV availability limitation rather than a CDRX acquisition failure.
+
+For Case 6869, Vehicle 1, automated CSV export also timed out. Its precise export availability should be recorded according to the final manual inspection.
+
+These results demonstrate successful integration of metadata-guided EDR acquisition, physical CDRX inventory generation, and Bosch-supported report export.
+
+The results represent an initial functional validation rather than a comprehensive assessment of export compatibility across all CISS EDR reports.
+
+### 6. Recommended Execution Order
+
+```powershell
+# Step 1: Acquire EDR candidate cases
+uv run python edr_main.py --run --limit 2
+
+# Step 2: Build the CDRX inventory
+uv run python build_cdrx_inventory.py
+
+# Step 3: Export one pending report for validation
+uv run python batch_cdr_exports.py --limit 1
+
+# Step 4: Process additional pending reports
+uv run python batch_cdr_exports.py --limit 5
+
+# Step 5: Refresh the inventory and review statuses
+uv run python build_cdrx_inventory.py
+```
+
+**Note:** This workflow requires an existing acquisition manifest and accessible CISS services. The inventory and export stages operate on locally available CDRX files and can be rerun independently of new downloads.
+
+
